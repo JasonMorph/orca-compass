@@ -451,7 +451,7 @@ describe('placement table in the CLI', () => {
     expect(out()).not.toMatch(/^coding:/m);
     stdout = [];
     expect(await main(['tiers', '--axis', 'coding'], io, deps)).toBe(0);
-    expect(out()).toMatch(/^coding: light < 70 ≤ daily < 78 ≤ advanced < 82 ≤ frontier; the top need takes 87 or more$/m);
+    expect(out()).toMatch(/^coding: light < 70 ≤ daily < 78 ≤ advanced < 82 ≤ frontier; the top need takes 83\.5 or more$/m);
     expect(out()).not.toMatch(/^cost:/m);
   });
 

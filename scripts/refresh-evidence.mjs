@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 // Build first with npm run build. Reads the LLMBenchmark dataset committed at
 // data/llmbenchmark/dataset.json (or --from <file>; --fetch downloads a fresh copy
-// there first) and rebuilds data/evidence-snapshot.json and its manifest. Existing
-// snapshot bands are retained; to change the cuts, edit the previous snapshot's
-// bands before running this script. data/evidence-archive.json keeps every score row
-// the dataset has published; a benchmark a model lost entirely comes back from it and keeps
-// counting. The diff summary lists those rows per metric for the update pull request.
+// there first) and rebuilds data/evidence-snapshot.json and its manifest. Snapshot
+// bands come from DEFAULT_BANDS and DEFAULT_TOP_BANDS in src/evidence/refresh.ts;
+// edit those constants and rerun to recalibrate. data/evidence-archive.json keeps
+// every score row the dataset has published; a benchmark a model lost entirely comes
+// back from it and may lower (never raise) an axis score. The diff summary lists
+// review warnings, profile changes, and restored rows for the update pull request.
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { archiveSummary, mergeArchive, parseArchive, serializeArchive } from '../dist/evidence/archive.js';
+import { archiveSummary, mergeArchive, parseArchive, retiredMetricsOf, serializeArchive } from '../dist/evidence/archive.js';
 import { planRefresh, serializeManifest } from '../dist/evidence/refresh.js';
 import { AXIS_WEIGHTS, BENCHMARKS } from '../dist/evidence/scoring.js';
 import { parseSnapshot } from '../dist/evidence/snapshot.js';
@@ -81,17 +82,36 @@ async function main() {
   const merged = mergeArchive(parseArchive(archiveText), JSON.parse(datasetText));
   const dataset = merged.dataset;
   const manifestPath = join(out, 'evidence-manifest.json');
-  const plan = planRefresh({ dataset, now: new Date().toISOString(), previous, previousText,
-    previousManifestText: await optionalText(manifestPath), curated });
+  const plan = planRefresh({
+    dataset,
+    now: new Date().toISOString(),
+    previous,
+    previousText,
+    previousManifestText: await optionalText(manifestPath),
+    curated,
+    restoredKeys: merged.restoredKeys,
+    metricShifts: merged.shifts,
+    retiredMetrics: retiredMetricsOf(merged),
+  });
   for (const warning of plan.warnings) console.error(`WARNING: ${warning}`);
   if (plan.failures.length) {
-    for (const failure of plan.failures) console.error(`Calibration failed: ${failure}`);
+    for (const failure of plan.failures) console.error(`Integrity check failed: ${failure}`);
     process.exitCode = 1;
     return;
   }
-  console.log('Calibration checks passed');
+  console.log('Integrity checks passed');
   const retained = archiveSummary(merged);
-  const diff = ['# Evidence snapshot refresh', '', ...(plan.changed ? (plan.diff.length ? plan.diff : ['No model profile changes.']) : ['No changes.']), '', ...retained].join('\n');
+  const warningSection = plan.warnings.length
+    ? ['## Review warnings', '', ...plan.warnings.map((warning) => `- ${warning}`), '']
+    : [];
+  const diff = [
+    '# Evidence snapshot refresh',
+    '',
+    ...warningSection,
+    ...(plan.changed ? (plan.diff.length ? plan.diff : ['No model profile changes.']) : ['No changes.']),
+    '',
+    ...retained,
+  ].join('\n');
   await mkdir(out, { recursive: true });
   const nextArchiveText = serializeArchive(merged.archive);
   if (nextArchiveText !== archiveText?.replace(/\r\n/g, '\n')) await writeFile(archivePath, nextArchiveText);

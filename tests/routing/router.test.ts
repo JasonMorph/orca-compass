@@ -532,7 +532,7 @@ describe('route with synthetic usage', () => {
   });
 
   it('routes a top need only to models at or above the top cuts, and reports it as frontier', () => {
-    const d = r({ needs: { coding: 'top', agentic: 'top', reasoning: 'top' } });
+    const d = route({ needs: { coding: 'top', agentic: 'top', reasoning: 'top' } }, { ...env, topBands: { coding: 87, agentic: 82, reasoning: 90 } }, DEFAULT_CONFIG);
     // Opus 5.5 (87.4/82/90.6) reaches every top cut; Astra and Fable 5.1 are high but not top.
     expect(d).toMatchObject({ status: 'ok', requestedTier: 'frontier', route: { agent: 'cursor', model: 'claude-opus-5-5-high' } });
     expect(d.reasons.join(' ')).toContain('needs coding=top agentic=top reasoning=top; eligible routes:');

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { archiveSummary, mergeArchive, parseArchive, serializeArchive, STALE_DAYS, type EvidenceArchive } from '../../src/evidence/archive.js';
+import { archiveSummary, mergeArchive, parseArchive, retiredMetricsOf, serializeArchive, STALE_DAYS, type EvidenceArchive } from '../../src/evidence/archive.js';
 import { buildProfile } from '../../src/placements/profiles.js';
 import { DEFAULT_CONFIG } from '../../src/config.js';
 import { buildSnapshot, DEFAULT_BANDS, METRIC_MAP } from '../../src/evidence/refresh.js';
@@ -170,5 +170,31 @@ describe('evidence archive', () => {
     const merge = mergeArchive(first, next);
     expect(merge.retained.some((r) => r.modelId === gone)).toBe(false);
     expect(merge.archive.rows.some((r) => r.modelId === gone)).toBe(true);
+  });
+
+  it('stabilizes rolling observation dates for unchanged live scores and reports retired metrics', () => {
+    const merge = mergeArchive(first, later('2026-11-25'));
+    const liveRow = scores(merge.dataset).find((r) => r.metric === 'vals_terminal_bench_4' && r.modelId === 'openai/gpt-6-astra')!;
+    expect(liveRow.observedAt).toBe('2026-11-10');
+    expect(retiredMetricsOf(merge)).toEqual(['aa_agentic_index']);
+    expect(merge.restoredKeys.size).toBe(merge.retained.length);
+  });
+
+  it('detects a uniform metric scale shift across at least 10 matched models', () => {
+    const models = Array.from({ length: 12 }, (_, i) => ({ id: `v/m-${i}`, slug: `m-${i}`, provider: 'v', name: `M${i}` }));
+    const makeDs = (date: string, delta: number) => ({
+      generatedAt: `${date}T04:00:00Z`,
+      models,
+      scores: models.map((m, i) => ({
+        modelId: m.id, metric: 'vals_vibe_code', value: Math.max(0, 0.8 - i * 0.02 + delta),
+        unit: 'ratio', source: 'vals', observedAt: date, sourceUrl: 'https://example.com',
+      })),
+      vendorReports: [],
+    });
+    const base = mergeArchive(undefined, makeDs('2026-12-03', 0)).archive;
+    const regraded = mergeArchive(base, makeDs('2026-12-04', -0.14));
+    expect(regraded.shifts).toEqual([{ metric: 'vals_vibe_code', benchmark: 'vibe_code_bench', matched: 12, sameDirection: 12, medianDelta: -14 }]);
+    const noisy = mergeArchive(base, makeDs('2026-12-04', -0.01));
+    expect(noisy.shifts).toEqual([]);
   });
 });
