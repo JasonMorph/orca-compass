@@ -9,6 +9,7 @@ import DefaultTheme from 'vitepress/theme-without-fonts'
 import SiteNotFound from './components/site/SiteNotFound.vue'
 import NavigationA11y from './components/site/NavigationA11y.vue'
 import NavInstall from './components/site/NavInstall.vue'
+import NavStats from './components/site/NavStats.vue'
 
 // --- end site imports ---
 
@@ -27,8 +28,12 @@ import ReadingTools from './components/docs/ReadingTools.vue'
     <!-- site slots (navigation, not-found page, site-wide chrome) -->
     <template #not-found><SiteNotFound /></template>
     <template #layout-bottom><NavigationA11y /></template>
-    <template #nav-bar-content-after><NavInstall /></template>
+    <template #nav-bar-content-after>
+      <NavStats />
+      <NavInstall />
+    </template>
     <template #nav-screen-content-before><NavInstall screen /></template>
+    <template #nav-screen-content-after><NavStats screen /></template>
     <template #sidebar-nav-before>
       <button class="oc-sidebar-close" type="button" @click="closeSidebar">Close menu</button>
     </template>

@@ -1,0 +1,74 @@
+name: Update site stats
+
+# Refresh the npm snapshot in a pull request. Pages is published separately.
+# Needs the repository setting "Allow GitHub Actions to create and approve pull requests".
+on:
+  schedule:
+    - cron: '30 5 * * *' # 05:30 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-site-stats
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Select the update branch
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=$(gh pr list --state open --base main --json headRefName,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false and (.headRefName | test("^site-stats/update-[0-9]+-[0-9]+$")))][0].headRefName // empty')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$branch" ]; then
+            git fetch origin "$branch"
+            git switch -c "$branch" FETCH_HEAD
+            git merge --no-edit origin/main
+            echo "existing=true" >> "$GITHUB_OUTPUT"
+          else
+            git switch -c "site-stats/update-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
+      - run: node scripts/update-site-stats.mjs
+      - name: Check for changed stats
+        id: changes
+        run: |
+          if ! git diff --quiet -- docs/.vitepress/site-stats.json; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      # PRs created with GITHUB_TOKEN do not trigger the normal pull request checks.
+      - if: steps.changes.outputs.changed == 'true'
+        run: npm ci
+      - if: steps.changes.outputs.changed == 'true'
+        run: npm test
+      - if: steps.changes.outputs.changed == 'true'
+        run: npm run site:check
+      - name: Publish the stats update pull request
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXISTING_PR: ${{ steps.branch.outputs.existing }}
+        run: |
+          git add docs/.vitepress/site-stats.json
+          git commit -m "chore(docs): update npm stats"
+          branch=$(git branch --show-current)
+          git push --set-upstream origin "$branch"
+          if [ "$EXISTING_PR" != "true" ]; then
+            gh pr create --base main --head "$branch" --title "chore(docs): update npm stats" \
+              --body "Refresh the OrcaCompass npm download snapshot. Tests and site checks passed in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          fi

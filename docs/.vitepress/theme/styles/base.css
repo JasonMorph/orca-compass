@@ -82,25 +82,43 @@
   display: none;
 }
 
-/* Keep the repository link reachable in both the bar and the phone menu. */
-.VPNav .VPSocialLink {
-  width: 44px;
-  height: 44px;
-  flex: none;
-}
+/* The search control keeps its name and shortcut at the narrower desktop widths. */
+@media (min-width: 960px) and (max-width: 1087.98px) {
+  .VPNavBar:has(.nav-stats) .VPNavBarSearch {
+    padding-left: var(--oc-space-3);
+  }
 
-.VPNav .VPSocialLink:focus-visible {
-  outline: 3px solid var(--oc-color-focus);
-  outline-offset: 2px;
+  .VPNavBar:has(.nav-stats) .DocSearch-Button {
+    justify-content: center;
+    width: 40px;
+    padding: 0;
+  }
+
+  .VPNavBar:has(.nav-stats) .DocSearch-Search-Icon {
+    margin-right: 0;
+  }
+
+  .VPNavBar:has(.nav-stats) .DocSearch-Button-Placeholder,
+  .VPNavBar:has(.nav-stats) .DocSearch-Button-Keys {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .VPNavBar:has(.nav-stats) .VPNavBarMenuLink {
+    padding-inline: var(--oc-space-2);
+  }
 }
 
 /*
- * From 768 px the theme switch and the repository link sit in the bar itself. The default
- * theme keeps the switch in a "more" menu until 1280 px; with both in the bar that menu
- * would be empty, so it is hidden.
+ * From 768 px the theme switch sits in the bar itself. The default theme keeps it
+ * in a "more" menu until 1280 px; with the switch in the bar that menu would be empty.
  */
 @media (min-width: 768px) {
-  .VPNavBar .VPNavBarSocialLinks,
   .VPNavBar .VPNavBarAppearance {
     display: flex;
     align-items: center;
@@ -133,10 +151,8 @@
 }
 
 /*
- * Between 768 px and 960 px the bar cannot hold the page links beside the search, the theme
- * switch, the repository link and the "Get started" button. The links move behind the three lines
- * there, as they do on a phone; the default theme would keep them in the bar from 768 px.
- * The menu then lists only the links, since the switch and the repository link stay in the bar.
+ * Between 768 px and 960 px the page links move into the menu. Search, appearance,
+ * the npm and GitHub links, and the "Get started" button stay in the bar.
  */
 @media (min-width: 768px) and (max-width: 959.98px) {
   .VPNav .VPNavBar .VPNavBarMenu {
@@ -151,8 +167,7 @@
     display: block;
   }
 
-  .VPNav .VPNavScreen .appearance,
-  .VPNav .VPNavScreen .social-links {
+  .VPNav .VPNavScreen .appearance {
     display: none;
   }
 }

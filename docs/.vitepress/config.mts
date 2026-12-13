@@ -94,9 +94,6 @@ export default defineConfig({
       { text: 'Commands', link: '/commands' },
       { text: 'Troubleshooting', link: '/troubleshooting' },
     ],
-    socialLinks: [
-      { icon: 'github', link: 'https://github.com/manomilano/orca-compass', ariaLabel: 'OrcaCompass on GitHub' },
-    ],
     sidebar: [
       { text: 'Start here', items: [
         { text: 'Getting started', link: '/getting-started' },
