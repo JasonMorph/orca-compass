@@ -36,19 +36,24 @@ The raw [LLMBenchmark.ai](https://llmbenchmark.ai) dataset is committed unchange
 at `data/llmbenchmark/dataset.json` (about 28 MB in this checkout). Every morning a workflow
 downloads it and, when the scores changed, opens a pull request for the
 maintainer. `npm run refresh-evidence` reads it and rebuilds the snapshot and
-manifest. It refuses to write either file when a calibration check fails;
-calibration runs on every refresh, changed or not.
+manifest using the band constants in `src/evidence/refresh.ts` as the single source of truth.
+Hard integrity checks (schema validity, raw unit domains, duplicate keys, and systemic
+coverage drops over 30%) refuse to write on failure and open an issue if the scheduled run
+fails; anchor band shifts, cross-axis gaps, retired metrics, and likely benchmark re-grades
+are reported as review warnings at the top of the pull request instead of blocking updates.
 
 Sources sometimes stop publishing a score, for example when they drop older
 models from a leaderboard. `data/evidence-archive.json` keeps the last known
 value of every axis score row the dataset has carried, and the refresh updates
-it from each dataset. When a model no longer has any live row of a benchmark,
+it from each dataset (also keeping the first-seen observation date for unchanged live values).
+When a model no longer has any live row of a benchmark,
 the refresh adds the archived rows back, dated to the last committed dataset
-that had them. A setting a source stopped reporting while it still reports
+that had them. Restored rows may lower a model's axis score (preserving weak historical results)
+or bridge a model with only one live benchmark, but never raise a live measured axis score.
+A setting a source stopped reporting while it still reports
 others (a low-effort run beside the high-effort one), or a source of a
-benchmark another source still reports, is not added back. Restored rows keep
-counting however old they are. The refresh summary in the update pull request
-lists them per metric, says when a metric is no longer published at all, and
+benchmark another source still reports, is not added back. The refresh summary in the update pull request
+lists restored rows per metric, flags metrics with sharp uniform scale shifts or no live rows left, and
 calls out rows older than 180 days, so the maintainer sees what rests on old
 data. The refresh never deletes archive rows. To withdraw a wrong value, delete
 its line from `data/evidence-archive.json`, run `npm run refresh-evidence`, and

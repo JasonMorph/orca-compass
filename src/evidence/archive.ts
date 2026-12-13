@@ -1,15 +1,29 @@
 import { METRIC_MAP } from './refresh.js';
+import { BENCHMARKS, rescale } from './scoring.js';
 
 /**
  * The evidence archive keeps the last known value of every axis score row LLMBenchmark has
  * published, so a row the dataset later drops is not lost. The refresh never deletes rows: the archive
  * is also the record to recover from. A refresh puts a dropped row back into the dataset only when the
  * model has no live row of that benchmark left, dated to the last dataset that had it, and it keeps
- * counting however old it gets. The refresh summary (in the update pull request) reports them.
+ * counting however old it gets (though restored rows may only lower an axis score, never raise it).
+ * The refresh summary (in the update pull request) reports restored rows and scale shifts.
  */
 export const ARCHIVE_SCHEMA = 1;
 /** Restored rows last seen longer ago than this are called out in the refresh summary. */
 export const STALE_DAYS = 180;
+/** Minimum matched models, same-direction share, and normalized median move to flag a likely re-grade. */
+const SHIFT_MIN_MODELS = 10;
+const SHIFT_MIN_SHARE = 0.8;
+const SHIFT_MIN_POINTS = 5;
+
+export interface MetricShift {
+  metric: string;
+  benchmark: string;
+  matched: number;
+  sameDirection: number;
+  medianDelta: number;
+}
 
 export interface ArchiveRow {
   modelId: string; metric: string; setting?: string;
@@ -28,7 +42,9 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === 'string' && value !== '';
 /** An empty setting is no setting, so the dataset and the archive name the same row the same way. */
-const key = (row: { modelId: string; metric: string; setting?: string | null }): string => JSON.stringify([row.modelId, row.metric, row.setting || null]);
+export const archiveRowKey = (row: { modelId: string; metric: string; setting?: string | null }): string =>
+  JSON.stringify([row.modelId, row.metric, row.setting || null]);
+const key = archiveRowKey;
 const days = (date: string): number => Date.parse(`${date}T00:00:00Z`) / 86_400_000;
 /** A real calendar day as YYYY-MM-DD; Date.parse would roll 2026-02-31 over to March. */
 const validDate = (value: unknown): value is string =>
@@ -62,10 +78,73 @@ export function serializeArchive(archive: EvidenceArchive): string {
 
 export interface ArchiveMerge {
   archive: EvidenceArchive;
-  /** The dataset with the retained rows added to its scores. */
+  /** The dataset with stabilized live dates and the retained rows added to its scores. */
   dataset: unknown;
   /** Archived rows added back: benchmarks a listed model no longer has any live row of. */
   retained: ArchiveRow[];
+  /** Keys of rows in `dataset.scores` that came from the archive rather than the live feed. */
+  restoredKeys: Set<string>;
+  /** Metrics whose matched live models shifted sharply in one direction (likely re-grade). */
+  shifts: MetricShift[];
+}
+
+function normalizedValue(metric: string, value: number, unit: string): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const benchmark = METRIC_MAP[metric]?.benchmark;
+  if (!benchmark || !Object.hasOwn(BENCHMARKS, benchmark)) return undefined;
+  const converted = unit === 'ratio' ? value * 100 : value;
+  const normalizedUnit = unit === 'ratio' ? 'percent' : unit;
+  if (normalizedUnit !== BENCHMARKS[benchmark].unit) return undefined;
+  return rescale(converted, BENCHMARKS[benchmark].range);
+}
+
+function detectMetricShifts(previous: EvidenceArchive | undefined, incoming: ScoreRow[]): MetricShift[] {
+  if (!previous) return [];
+  const prevBest = new Map<string, Map<string, number>>();
+  for (const row of previous.rows) {
+    if (row.lastSeen !== undefined || !Object.hasOwn(METRIC_MAP, row.metric)) continue;
+    const norm = normalizedValue(row.metric, row.value, row.unit);
+    if (norm === undefined) continue;
+    let byModel = prevBest.get(row.metric);
+    if (!byModel) prevBest.set(row.metric, byModel = new Map());
+    const old = byModel.get(row.modelId);
+    if (old === undefined || norm > old) byModel.set(row.modelId, norm);
+  }
+  const nextBest = new Map<string, Map<string, number>>();
+  for (const row of incoming) {
+    if (!object(row) || !Object.hasOwn(METRIC_MAP, row.metric)) continue;
+    const norm = normalizedValue(row.metric, row.value, row.unit);
+    if (norm === undefined) continue;
+    let byModel = nextBest.get(row.metric);
+    if (!byModel) nextBest.set(row.metric, byModel = new Map());
+    const old = byModel.get(row.modelId);
+    if (old === undefined || norm > old) byModel.set(row.modelId, norm);
+  }
+  const shifts: MetricShift[] = [];
+  for (const [metric, after] of nextBest) {
+    const before = prevBest.get(metric);
+    if (!before) continue;
+    const deltas: number[] = [];
+    for (const [modelId, nextVal] of after) {
+      const prevVal = before.get(modelId);
+      if (prevVal !== undefined) deltas.push(nextVal - prevVal);
+    }
+    if (deltas.length < SHIFT_MIN_MODELS) continue;
+    deltas.sort((a, b) => a - b);
+    const mid = Math.floor(deltas.length / 2);
+    const median = deltas.length % 2 ? deltas[mid] : (deltas[mid - 1] + deltas[mid]) / 2;
+    if (Math.abs(median) < SHIFT_MIN_POINTS) continue;
+    const sameDirection = deltas.filter((d) => (median < 0 ? d < 0 : d > 0)).length;
+    if (sameDirection / deltas.length < SHIFT_MIN_SHARE) continue;
+    shifts.push({
+      metric,
+      benchmark: METRIC_MAP[metric].benchmark,
+      matched: deltas.length,
+      sameDirection,
+      medianDelta: Math.round(median * 10) / 10,
+    });
+  }
+  return shifts.sort((a, b) => (a.metric < b.metric ? -1 : a.metric > b.metric ? 1 : 0));
 }
 
 /**
@@ -84,11 +163,13 @@ export function mergeArchive(previous: EvidenceArchive | undefined, dataset: unk
     ? new Set((dataset.models as unknown[]).filter(object).map((model) => model.id).filter((id): id is string => typeof id === 'string'))
     : undefined;
   if (previous && date < previous.dataDate) throw new Error(`dataset from ${date} is older than the evidence archive (${previous.dataDate})`);
+  const incomingScores = dataset.scores as ScoreRow[];
+  const shifts = detectMetricShifts(previous, incomingScores);
   const rows = new Map((previous?.rows ?? []).map((row) => [key(row), row]));
   const present = new Set<string>();
   const measured = new Set<string>();
-  for (const raw of dataset.scores as ScoreRow[]) {
-    if (!object(raw) || !Object.hasOwn(METRIC_MAP, raw.metric)) continue;
+  const liveScores = incomingScores.map((raw) => {
+    if (!object(raw) || !Object.hasOwn(METRIC_MAP, raw.metric)) return raw;
     const id = key(raw);
     present.add(id);
     measured.add(JSON.stringify([raw.modelId, METRIC_MAP[raw.metric].benchmark]));
@@ -96,12 +177,15 @@ export function mergeArchive(previous: EvidenceArchive | undefined, dataset: unk
     const same = old && old.value === raw.value && old.unit === raw.unit && old.source === raw.source && old.sourceUrl === raw.sourceUrl;
     // Store only what parseArchive accepts, so one odd dataset row cannot make the next refresh refuse the archive.
     const observed = typeof raw.observedAt === 'string' ? raw.observedAt.slice(0, 10) : '';
+    const stableObservedAt = same ? old.observedAt : validDate(observed) ? observed : date;
     rows.set(id, {
       modelId: raw.modelId, metric: raw.metric, ...(raw.setting ? { setting: raw.setting } : {}),
       value: raw.value, unit: raw.unit, source: raw.source, sourceUrl: raw.sourceUrl,
-      observedAt: same ? old.observedAt : validDate(observed) ? observed : date,
+      observedAt: stableObservedAt,
     });
-  }
+    // Stabilize rolling feed observation dates for unchanged values so snapshots do not churn daily.
+    return same && raw.observedAt !== stableObservedAt ? { ...raw, observedAt: stableObservedAt } : raw;
+  });
   const retained: ArchiveRow[] = [];
   for (const [id, row] of rows) {
     if (present.has(id)) continue;
@@ -118,9 +202,19 @@ export function mergeArchive(previous: EvidenceArchive | undefined, dataset: unk
   }));
   return {
     archive: { schemaVersion: ARCHIVE_SCHEMA, dataDate: date, rows: sorted },
-    dataset: { ...dataset, scores: [...dataset.scores, ...added] },
+    dataset: { ...dataset, scores: [...liveScores, ...added] },
     retained,
+    restoredKeys: new Set(retained.map(key)),
+    shifts,
   };
+}
+
+/** Metrics restored from the archive that no longer have any live row in the dataset. */
+export function retiredMetricsOf(merge: ArchiveMerge): string[] {
+  if (!merge.retained.length) return [];
+  const dataset = merge.dataset as { scores: ScoreRow[] };
+  const live = new Set(dataset.scores.filter((row) => !merge.restoredKeys.has(key(row))).map((row) => row.metric));
+  return [...new Set(merge.retained.map((row) => row.metric))].filter((metric) => !live.has(metric)).sort();
 }
 
 /**

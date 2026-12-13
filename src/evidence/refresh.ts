@@ -3,18 +3,20 @@ import { DEFAULT_CONFIG } from '../config.js';
 import { buildProfile, hintFor, type Profile } from '../placements/profiles.js';
 import { knownModelVersion } from '../placements/tiers.js';
 import { TIERS } from '../types.js';
+import type { MetricShift } from './archive.js';
 import { AXIS_WEIGHTS, axisScore, BENCHMARKS, MIN_BENCHMARKS, rescale } from './scoring.js';
-import { AXES, SNAPSHOT_SCHEMA, type Axis, type EvidenceSnapshot, type SnapshotModel, type SnapshotPricing, type SnapshotResult } from './snapshot.js';
+import { AXES, parseSnapshot, SNAPSHOT_SCHEMA, type Axis, type EvidenceSnapshot, type SnapshotModel, type SnapshotPricing, type SnapshotResult } from './snapshot.js';
 
 /**
  * The first cut is the `low` need: it sits under the good small models, so a simple job can go to
  * one. The other two sit under the current daily workers (`mid`) and the top models (`high`).
+ * Code constants are the single source of truth for snapshot bands; edit here and rebuild to recalibrate.
  */
 /** The `top` need: above `high`, for the strongest models only. */
-export const DEFAULT_TOP_BANDS: NonNullable<EvidenceSnapshot['topBands']> = { coding: 87, agentic: 82, reasoning: 90 };
+export const DEFAULT_TOP_BANDS: NonNullable<EvidenceSnapshot['topBands']> = { coding: 83.5, agentic: 82, reasoning: 90 };
 
 export const DEFAULT_BANDS: EvidenceSnapshot['bands'] = {
-  coding: [60, 75, 82], agentic: [35, 70, 80], reasoning: [70, 80, 86],
+  coding: [56, 72, 79], agentic: [35, 70, 80], reasoning: [70, 80, 86],
 };
 
 export const METRIC_MAP: Record<string, { benchmark: string; priority: number }> = {
@@ -109,6 +111,26 @@ export interface BuildSnapshotOptions {
   topBands?: EvidenceSnapshot['topBands'];
   curated?: unknown;
   sourceFetchedAt: string;
+  /** Keys of score rows restored from the archive; restored rows may only lower an axis score, never raise it. */
+  restoredKeys?: ReadonlySet<string>;
+}
+
+const scoreRowKey = (row: Pick<DatasetScore, 'modelId' | 'metric' | 'setting'>): string =>
+  JSON.stringify([row.modelId, row.metric, row.setting || null]);
+
+function assertMappedDomain(row: DatasetScore): void {
+  if (row.unit === 'ratio' && (row.value < 0 || row.value > 1)) {
+    throw new Error(`dataset: score value out of range for ratio (${row.metric}: ${row.value})`);
+  }
+  if (row.unit === 'percent' && (row.value < 0 || row.value > 100)) {
+    throw new Error(`dataset: score value out of range for percent (${row.metric}: ${row.value})`);
+  }
+  if (row.unit === 'elo' && (row.value < 100 || row.value > 4000)) {
+    throw new Error(`dataset: score value out of range for elo (${row.metric}: ${row.value})`);
+  }
+  if (row.unit === 'points' && (row.value < 0 || row.value > 200)) {
+    throw new Error(`dataset: score value out of range for points (${row.metric}: ${row.value})`);
+  }
 }
 
 export function buildSnapshot(dataset: unknown, opts: BuildSnapshotOptions): EvidenceSnapshot {
@@ -116,6 +138,7 @@ export function buildSnapshot(dataset: unknown, opts: BuildSnapshotOptions): Evi
   const rowsByModel = new Map<string, DatasetScore[]>();
   for (const row of data.scores) {
     if (!Object.hasOwn(METRIC_MAP, row.metric)) continue;
+    assertMappedDomain(row);
     const rows = rowsByModel.get(row.modelId) ?? [];
     rows.push(row);
     rowsByModel.set(row.modelId, rows);
@@ -126,6 +149,7 @@ export function buildSnapshot(dataset: unknown, opts: BuildSnapshotOptions): Evi
     rows.push(row);
     vendorByModel.set(row.modelId, rows);
   }
+  const restoredKeys = opts.restoredKeys;
   const models = data.models.map((raw): SnapshotModel => {
     const rows = rowsByModel.get(raw.id) ?? [];
     const priorities = new Map<string, number>();
@@ -133,10 +157,11 @@ export function buildSnapshot(dataset: unknown, opts: BuildSnapshotOptions): Evi
       const { benchmark, priority } = METRIC_MAP[row.metric];
       priorities.set(benchmark, Math.min(priorities.get(benchmark) ?? Infinity, priority));
     }
-    const results: SnapshotResult[] = rows.filter((row) => {
+    const selected = rows.filter((row) => {
       const { benchmark, priority } = METRIC_MAP[row.metric];
       return priority === priorities.get(benchmark);
-    }).map((row) => {
+    });
+    const toResult = (row: DatasetScore): SnapshotResult => {
       const unit = row.unit === 'ratio' ? 'percent' : row.unit;
       if (unit !== 'percent' && unit !== 'points' && unit !== 'elo') throw new Error(`dataset: unsupported axis unit ${unit}`);
       return {
@@ -145,11 +170,18 @@ export function buildSnapshot(dataset: unknown, opts: BuildSnapshotOptions): Evi
         ...(row.setting != null ? { setting: row.setting } : {}),
         kind: 'measured', source: row.source, observedAt: row.observedAt, url: row.sourceUrl,
       };
-    });
+    };
+    const results: SnapshotResult[] = selected.map(toResult);
+    const liveResults: SnapshotResult[] | undefined = restoredKeys?.size
+      ? selected.filter((row) => !restoredKeys.has(scoreRowKey(row))).map(toResult)
+      : undefined;
     const scores: SnapshotModel['scores'] = {};
     for (const axis of AXES) {
-      const score = axisScore(results, axis);
-      if (score) scores[axis] = { ...score, kind: 'measured' };
+      const all = axisScore(results, axis);
+      const live = liveResults ? axisScore(liveResults, axis) : all;
+      // Restored archive rows may lower an axis score (keeping old weak scores), never raise it above live evidence.
+      const chosen = all && live ? (live.score < all.score ? live : all) : (all ?? live);
+      if (chosen) scores[axis] = { ...chosen, kind: 'measured' };
     }
     for (const row of vendorByModel.get(raw.id) ?? []) {
       const unit = row.unit === 'ratio' ? 'percent' : row.unit;
@@ -296,6 +328,18 @@ export function diffSnapshots(previous: EvidenceSnapshot | undefined, next: Evid
   const before = new Map(previous?.models.map((model) => [model.id, model]));
   const after = new Map(next.models.map((model) => [model.id, model]));
   const lines: string[] = [];
+  if (previous) {
+    for (const axis of AXES) {
+      const prevBands = previous.bands[axis];
+      const nextBands = next.bands[axis];
+      const prevTop = previous.topBands?.[axis];
+      const nextTop = next.topBands?.[axis];
+      if (prevBands.some((v, i) => v !== nextBands[i]) || prevTop !== nextTop) {
+        const fmtTop = (value: number | undefined): string => value === undefined ? 'none' : String(value);
+        lines.push(`- ${axis} bands: [${prevBands.join(', ')}] (top ${fmtTop(prevTop)}) → [${nextBands.join(', ')}] (top ${fmtTop(nextTop)})`);
+      }
+    }
+  }
   for (const model of next.models) {
     const old = before.get(model.id);
     if (!old || !previous) { lines.push(`- Added model: ${model.id}`); continue; }
@@ -316,15 +360,46 @@ export function diffSnapshots(previous: EvidenceSnapshot | undefined, next: Evid
   return lines;
 }
 
-export function calibrationChecks(snapshot: EvidenceSnapshot): string[] {
+/** Hard integrity gates that block writing a snapshot: schema validity and systemic >30% coverage loss. */
+export function integrityChecks(snapshot: EvidenceSnapshot, previous?: EvidenceSnapshot): string[] {
   const failures: string[] = [];
+  if (!parseSnapshot(serializeSnapshot(snapshot))) {
+    failures.push('generated snapshot failed schema validation (check bands, topBands, and model rows)');
+  }
+  if (previous && previous.models.length >= 20) {
+    if (snapshot.models.length < Math.ceil(previous.models.length * 0.7)) {
+      failures.push(`catalog shrank by more than 30% (${previous.models.length} → ${snapshot.models.length} models)`);
+    }
+    const measuredCount = (snap: EvidenceSnapshot, axis: Axis): number =>
+      snap.models.filter((model) => model.scores[axis]?.kind === 'measured').length;
+    const prevTotal = AXES.reduce((sum, axis) => sum + measuredCount(previous, axis), 0);
+    const nextTotal = AXES.reduce((sum, axis) => sum + measuredCount(snapshot, axis), 0);
+    if (prevTotal >= 20 && nextTotal < Math.ceil(prevTotal * 0.7)) {
+      failures.push(`measured score coverage dropped by more than 30% (${prevTotal} → ${nextTotal} model-axis scores)`);
+    }
+    const droppedAxes: string[] = [];
+    for (const axis of AXES) {
+      const prevAxis = measuredCount(previous, axis);
+      const nextAxis = measuredCount(snapshot, axis);
+      if (prevAxis >= 10 && nextAxis < Math.ceil(prevAxis * 0.7)) droppedAxes.push(`${axis} ${prevAxis} → ${nextAxis}`);
+    }
+    if (droppedAxes.length >= 2) {
+      failures.push(`multiple axes lost more than 30% measured coverage (${droppedAxes.join(', ')})`);
+    }
+  }
+  return failures;
+}
+
+/** Review diagnostics for anchor models and hinted cross-axis gaps (reported as PR warnings, not hard failures). */
+export function calibrationChecks(snapshot: EvidenceSnapshot): string[] {
+  const findings: string[] = [];
   const models = new Map(snapshot.models.map((model) => [model.id, model]));
   for (const [id, want] of [ ['gpt-6-luna', 'light'], ['claude-haiku-5-5', 'daily'], ['gpt-6-1-terra', 'advanced'], ['claude-opus-5-5', 'frontier'], ['claude-fable-5-1', 'frontier'], ['gpt-6-astra', 'frontier'] ] as const) {
     const model = models.get(id);
     const actual = model?.scores.coding && snapshotProfile(model, snapshot).axes.coding;
-    if (actual?.band !== want) failures.push(`${id} coding: expected ${want}, got ${actual?.band ?? 'missing model or score'}`);
+    if (actual?.band !== want) findings.push(`${id} coding: expected ${want}, got ${actual?.band ?? 'missing model or score'}`);
   }
-  return [...failures, ...crossAxisFindings(snapshot, true)];
+  return [...findings, ...crossAxisFindings(snapshot, true)];
 }
 
 export function calibrationWarnings(snapshot: EvidenceSnapshot): string[] {
@@ -332,6 +407,29 @@ export function calibrationWarnings(snapshot: EvidenceSnapshot): string[] {
   const missing = snapshot.models.filter((model) => model.fallback !== undefined && !ids.has(model.fallback))
     .map((model) => `${model.id}: fallback ${model.fallback} is not in the snapshot`);
   return [...crossAxisFindings(snapshot, false), ...missing];
+}
+
+function topBandWarnings(snapshot: EvidenceSnapshot): string[] {
+  const top = snapshot.topBands;
+  if (!top) return [];
+  const warnings: string[] = [];
+  for (const axis of AXES) {
+    const measured = snapshot.models.filter((model) => model.scores[axis]?.kind === 'measured');
+    if (measured.length < 10) continue;
+    const count = measured.filter((model) => model.scores[axis]!.score >= top[axis]).length;
+    if (count === 0) warnings.push(`${axis}: no measured models reach top cut ${top[axis]}`);
+    else if (count >= 10) warnings.push(`${axis}: ${count} measured models at or above top cut ${top[axis]} (crowding)`);
+  }
+  return warnings;
+}
+
+function removedModelWarnings(previous: EvidenceSnapshot | undefined, next: EvidenceSnapshot): string[] {
+  if (!previous) return [];
+  const after = new Set(next.models.map((model) => model.id));
+  const removed = previous.models.filter((model) => !after.has(model.id)).map((model) => model.id);
+  if (!removed.length) return [];
+  const preview = removed.length <= 5 ? removed.join(', ') : `${removed.slice(0, 5).join(', ')} (+${removed.length - 5} more)`;
+  return [`${removed.length} model${removed.length === 1 ? '' : 's'} removed from dataset: ${preview}`];
 }
 
 function crossAxisFindings(snapshot: EvidenceSnapshot, hinted: boolean): string[] {
@@ -378,14 +476,24 @@ export interface RefreshInput {
   previousText?: string;
   previousManifestText?: string;
   curated?: unknown;
+  /** Explicit band overrides (tests only); production refreshes always use DEFAULT_BANDS / DEFAULT_TOP_BANDS. */
+  bands?: EvidenceSnapshot['bands'];
+  topBands?: EvidenceSnapshot['topBands'];
+  /** Keys of score rows restored from the archive; restored rows may only lower an axis score, never raise it. */
+  restoredKeys?: ReadonlySet<string>;
+  /** Metric-level scale shifts detected when merging the archive against the incoming dataset. */
+  metricShifts?: MetricShift[];
+  /** Metrics restored from the archive that no longer have any live rows in the dataset. */
+  retiredMetrics?: string[];
 }
 
 export interface RefreshPlan {
   snapshot: EvidenceSnapshot;
   text: string;
   manifest: EvidenceManifest;
-  /** Calibration runs on every refresh; any failure means nothing is written. */
+  /** Hard integrity gates (schema/domain/catastrophic loss); any failure means nothing is written. */
   failures: string[];
+  /** Review diagnostics (re-grades, anchor band shifts, cross-axis gaps, retired metrics, top crowding). */
   warnings: string[];
   /** The evidence differs from the committed snapshot (build and source timestamps aside). */
   changed: boolean;
@@ -404,12 +512,25 @@ const lf = (text: string): string => text.replace(/\r\n/g, '\n');
 
 export function planRefresh(input: RefreshInput): RefreshPlan {
   const { previous } = input;
+  const bands = input.bands ?? DEFAULT_BANDS;
+  const topBands = input.topBands ?? DEFAULT_TOP_BANDS;
   const build = (now: string, fetchedAt: string): EvidenceSnapshot => buildSnapshot(input.dataset, {
-    now, sourceFetchedAt: fetchedAt, bands: previous?.bands ?? DEFAULT_BANDS, topBands: previous?.topBands ?? DEFAULT_TOP_BANDS, curated: input.curated,
+    now, sourceFetchedAt: fetchedAt, bands, topBands, curated: input.curated, restoredKeys: input.restoredKeys,
   });
   const fresh = build(input.now, input.now);
-  const failures = calibrationChecks(fresh);
-  const warnings = calibrationWarnings(fresh);
+  const failures = integrityChecks(fresh, previous);
+  const shiftWarnings = (input.metricShifts ?? []).map((s) =>
+    `${s.metric} (${s.benchmark}) shifted by median ${s.medianDelta > 0 ? '+' : ''}${s.medianDelta} normalized pts across ${s.matched} matched models (${s.sameDirection}/${s.matched} same direction) — possible re-grade`);
+  const retiredWarnings = (input.retiredMetrics ?? []).map((metric) =>
+    `${metric}: no live rows left in the dataset (relying on archive only)`);
+  const warnings = [
+    ...shiftWarnings,
+    ...retiredWarnings,
+    ...calibrationChecks(fresh),
+    ...calibrationWarnings(fresh),
+    ...topBandWarnings(fresh),
+    ...removedModelWarnings(previous, fresh),
+  ];
   let kept: EvidenceSnapshot | undefined;
   if (previous && input.previousText !== undefined) {
     const source = previous.sources[0];

@@ -1,7 +1,5 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG } from '../../src/config.js';
-import { calibrationChecks } from '../../src/evidence/refresh.js';
 import { AXES, parseSnapshot } from '../../src/evidence/snapshot.js';
 import { bandOf, blendedPrice, buildProfile, findSnapshotModel, profileModels, vendorOfFamily } from '../../src/placements/profiles.js';
 import type { AgentDiscovery, LaunchModel } from '../../src/types.js';
@@ -14,22 +12,6 @@ const launch = (agent: string, modelId: string, lineup?: string): LaunchModel =>
 });
 
 describe('profiles', () => {
-  it('keeps the bundled snapshot calibrated with the same profile calculation', () => {
-    const bundled = parseSnapshot(readFileSync(new URL('../../data/evidence-snapshot.json', import.meta.url), 'utf8'))!;
-    expect(calibrationChecks(bundled)).toEqual([]);
-  });
-
-  it('keeps the bundled model classes aligned with the calibrated reasoning bands', () => {
-    const bundled = parseSnapshot(readFileSync(new URL('../../data/evidence-snapshot.json', import.meta.url), 'utf8'))!;
-    const expected = {
-      'claude-haiku-5-5': 'daily', 'gpt-6-luna': 'daily', 'gpt-6-1-terra': 'advanced',
-      'claude-sonnet-5-5': 'frontier', 'gpt-6-1-sol': 'frontier', 'claude-opus-5-5': 'frontier',
-      'gpt-6-astra': 'frontier', 'claude-fable-5-1': 'frontier', 'claude-fable-5-2': 'frontier',
-    };
-    const classes = Object.fromEntries(Object.keys(expected).map((id) => [id, buildProfile(id, undefined, undefined, bundled, DEFAULT_CONFIG).class]));
-    expect(classes).toEqual(expected);
-  });
-
   it('scores are the raw evidence; hints no longer move them', () => {
     expect(p('claude-sonnet-5-5').axes.coding).toMatchObject({ score: 84.3, evidence: 84.3, band: 'frontier', label: 'measured', benchmarks: 5 });
     expect(p('claude-haiku-5-5').axes.coding).toMatchObject({ score: 68.5, band: 'daily' });

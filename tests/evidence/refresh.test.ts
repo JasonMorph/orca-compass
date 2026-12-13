@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { applyFallbacks, buildSnapshot, calibrationChecks, calibrationWarnings, DEFAULT_BANDS, diffSnapshots, displayName, estimateScores, familyOfSlug, mergeCurated, planRefresh, serializeManifest } from '../../src/evidence/refresh.js';
+import { applyFallbacks, buildSnapshot, calibrationChecks, calibrationWarnings, DEFAULT_BANDS, DEFAULT_TOP_BANDS, diffSnapshots, displayName, estimateScores, familyOfSlug, integrityChecks, mergeCurated, planRefresh, serializeManifest } from '../../src/evidence/refresh.js';
 import { BENCHMARKS } from '../../src/evidence/scoring.js';
 import { parseSnapshot, type SnapshotModel, type SnapshotResult } from '../../src/evidence/snapshot.js';
 
@@ -79,6 +79,52 @@ describe('snapshot builder', () => {
   });
   it('rejects duplicate model, metric and setting rows', () => {
     expect(() => buildSnapshot({ ...dataset, scores: [...dataset.scores, dataset.scores[0]] }, opts)).toThrow(/dataset:.*duplicate/i);
+  });
+  it.each([
+    { metric: 'vals_vibe_code', unit: 'ratio', value: 75 },
+    { metric: 'vals_vibe_code', unit: 'ratio', value: -0.1 },
+    { metric: 'vals_vibe_code', unit: 'percent', value: 105 },
+    { metric: 'webdev_elo', unit: 'elo', value: 50 },
+    { metric: 'aa_agentic_index', unit: 'points', value: 250 },
+  ])('rejects mapped scores outside their unit domain: %j', ({ metric, unit, value }) => {
+    const bad = structuredClone(dataset);
+    const row = bad.scores.find((s: { metric: string }) => s.metric === metric);
+    row.unit = unit;
+    row.value = value;
+    expect(() => buildSnapshot(bad, opts)).toThrow(/out of range/i);
+  });
+  it('lets restored archive rows lower a live axis score but never raise it, while keeping single-live bridges', () => {
+    const custom = {
+      generatedAt: '2026-12-12T04:00:00Z',
+      models: [
+        { id: 'v/inflated', slug: 'inflated', provider: 'v', name: 'Inflated' },
+        { id: 'v/weak', slug: 'weak', provider: 'v', name: 'Weak' },
+        { id: 'v/bridge', slug: 'bridge', provider: 'v', name: 'Bridge' },
+      ],
+      scores: [
+        // Live average is 60; restored vibe_code is 90 (would raise to 70) -> ignore uplift, stay 60.
+        { modelId: 'v/inflated', metric: 'livebench_coding', value: 0.6, unit: 'ratio', source: 'lb', observedAt: '2026-12-12', sourceUrl: 'https://example.com' },
+        { modelId: 'v/inflated', metric: 'vals_swe_bench', value: 0.6, unit: 'ratio', source: 'vals', observedAt: '2026-12-12', sourceUrl: 'https://example.com' },
+        { modelId: 'v/inflated', metric: 'vals_vibe_code', value: 0.9, unit: 'ratio', source: 'vals', observedAt: '2026-12-03', sourceUrl: 'https://example.com' },
+        // Live average is 60; restored vibe_code is 20 (lowers to 44) -> keep lower score 44.
+        { modelId: 'v/weak', metric: 'livebench_coding', value: 0.6, unit: 'ratio', source: 'lb', observedAt: '2026-12-12', sourceUrl: 'https://example.com' },
+        { modelId: 'v/weak', metric: 'vals_swe_bench', value: 0.6, unit: 'ratio', source: 'vals', observedAt: '2026-12-12', sourceUrl: 'https://example.com' },
+        { modelId: 'v/weak', metric: 'vals_vibe_code', value: 0.2, unit: 'ratio', source: 'vals', observedAt: '2026-12-03', sourceUrl: 'https://example.com' },
+        // Only 1 live benchmark + 1 restored bridge -> keep bridge score.
+        { modelId: 'v/bridge', metric: 'livebench_coding', value: 0.6, unit: 'ratio', source: 'lb', observedAt: '2026-12-12', sourceUrl: 'https://example.com' },
+        { modelId: 'v/bridge', metric: 'vals_vibe_code', value: 0.8, unit: 'ratio', source: 'vals', observedAt: '2026-12-03', sourceUrl: 'https://example.com' },
+      ],
+      vendorReports: [],
+    };
+    const restoredKeys = new Set([
+      JSON.stringify(['v/inflated', 'vals_vibe_code', null]),
+      JSON.stringify(['v/weak', 'vals_vibe_code', null]),
+      JSON.stringify(['v/bridge', 'vals_vibe_code', null]),
+    ]);
+    const snap = buildSnapshot(custom, { ...opts, restoredKeys });
+    expect(snap.models.find((m) => m.id === 'inflated')!.scores.coding).toEqual({ score: 60, benchmarks: 2, kind: 'measured' });
+    expect(snap.models.find((m) => m.id === 'weak')!.scores.coding).toEqual({ score: 44, benchmarks: 3, kind: 'measured' });
+    expect(snap.models.find((m) => m.id === 'bridge')!.scores.coding).toEqual({ score: 71.4, benchmarks: 2, kind: 'measured' });
   });
   it('does not mutate the input dataset', () => {
     const input = structuredClone(dataset);
@@ -338,7 +384,7 @@ describe('calibration and diffs', () => {
   });
   it('diffs bands and scores using raw evidence scores', () => {
     const next = structuredClone(built);
-    next.models.find((m) => m.id === 'claude-haiku-5-5')!.scores.coding!.score = 80;
+    next.models.find((m) => m.id === 'claude-haiku-5-5')!.scores.coding!.score = 75;
     expect(diffSnapshots(built, next).join('\n')).toMatch(/claude-haiku-5-5.*coding.*daily.*advanced/i);
     expect(diffSnapshots(undefined, built)[0]).toMatch(/added/i);
     expect(diffSnapshots(built, built)).toEqual([]);
@@ -356,8 +402,12 @@ describe('calibration and diffs', () => {
     expect(diffSnapshots(built, next).join('\n')).toMatch(/claude-haiku-5-5.*reasoning.*unranked/i);
     expect(diffSnapshots(next, built).join('\n')).toMatch(/claude-haiku-5-5.*reasoning/);
     const edge = structuredClone(built);
-    edge.models.find((m) => m.id === 'claude-fable-5-1')!.scores.coding!.score = 81.9;
+    edge.models.find((m) => m.id === 'claude-fable-5-1')!.scores.coding!.score = DEFAULT_BANDS.coding[2] - 0.1;
     expect(diffSnapshots(built, edge).join('\n')).toMatch(/claude-fable-5-1.*coding.*frontier.*advanced/i);
+    const rebanded = structuredClone(built);
+    rebanded.bands.coding = [55, 71, 78];
+    rebanded.topBands = { ...DEFAULT_TOP_BANDS, coding: 83 };
+    expect(diffSnapshots(built, rebanded)[0]).toContain('coding bands: [56, 72, 79] (top 83.5) → [55, 71, 78] (top 83)');
   });
   it('includes exact one-point movements despite floating-point rounding', () => {
     const extra: SnapshotModel = { id: 'unknown', aliases: [], provider: 'test', name: 'Unknown', results: [], scores: { coding: { score: 0.4, benchmarks: 2, kind: 'measured' } } };
@@ -436,10 +486,44 @@ describe('refresh plan', () => {
     expect(plan.diff.join('\n')).toContain('claude-opus-5-5');
   });
 
-  it('runs calibration even when the evidence is unchanged', () => {
-    const odd = planRefresh({ dataset, now: '2026-11-10T05:00:00.000Z', previous: { ...first.snapshot, bands: { ...first.snapshot.bands, coding: [10, 20, 30] } } });
-    const plan = planRefresh({ dataset, now: later, previous: odd.snapshot, previousText: odd.text, previousManifestText: serializeManifest(odd.manifest) });
-    expect(plan.changed).toBe(false);
-    expect(plan.failures.join('\n')).toContain('gpt-6-luna coding: expected light');
+  it('always applies code bands instead of carrying stale previous snapshot bands', () => {
+    const stale = { ...first.snapshot, bands: { ...first.snapshot.bands, coding: [60, 75, 82] as [number, number, number] } };
+    const staleText = JSON.stringify(stale);
+    const plan = planRefresh({ dataset, now: later, previous: stale, previousText: staleText, previousManifestText: serializeManifest(first.manifest) });
+    expect(plan.changed).toBe(true);
+    expect(plan.snapshot.bands).toEqual(DEFAULT_BANDS);
+    expect(plan.diff.join('\n')).toContain('coding bands: [60, 75, 82]');
+  });
+
+  it('reports anchor shifts, metric re-grades, and retired metrics as warnings without failing', () => {
+    const plan = planRefresh({
+      dataset,
+      now: later,
+      bands: { ...DEFAULT_BANDS, coding: [10, 20, 30] },
+      metricShifts: [{ metric: 'vals_vibe_code', benchmark: 'vibe_code_bench', matched: 48, sameDirection: 48, medianDelta: -13.9 }],
+      retiredMetrics: ['aa_agentic_index'],
+    });
+    expect(plan.failures).toEqual([]);
+    expect(plan.warnings.join('\n')).toContain('gpt-6-luna coding: expected light');
+    expect(plan.warnings.join('\n')).toContain('vals_vibe_code (vibe_code_bench) shifted by median -13.9');
+    expect(plan.warnings.join('\n')).toContain('aa_agentic_index: no live rows left');
+  });
+
+  it('hard-fails integrity checks when catalog or measured coverage drops by more than 30%', () => {
+    const bigPrev = structuredClone(first.snapshot);
+    bigPrev.models = Array.from({ length: 30 }, (_, i) => ({
+      ...first.snapshot.models[0],
+      id: `m-${i}`,
+      scores: {
+        coding: { score: 70, benchmarks: 3, kind: 'measured' as const },
+        agentic: { score: 70, benchmarks: 3, kind: 'measured' as const },
+        reasoning: { score: 80, benchmarks: 3, kind: 'measured' as const },
+      },
+    }));
+    const shrunk = { ...bigPrev, models: bigPrev.models.slice(0, 15) };
+    const failures = integrityChecks(shrunk, bigPrev).join('\n');
+    expect(failures).toContain('catalog shrank by more than 30%');
+    expect(failures).toContain('measured score coverage dropped by more than 30%');
+    expect(failures).toContain('multiple axes lost more than 30%');
   });
 });
